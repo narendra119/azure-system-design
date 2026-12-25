@@ -1,19 +1,17 @@
+import json
 import os
-import uuid
-from fastapi import FastAPI, Header, HTTPException, Response
+from fastapi import FastAPI, Response
 from pydantic import BaseModel
 import psycopg
 import redis
 
 DB_URL = "postgresql://lunchuser:lunchpass@127.0.0.1:5432/lunchroulette"
-SERVER_NAME = os.getenv("SERVER_NAME", "app-1")
-USE_REDIS = os.getenv("USE_REDIS", "0") == "1"
+
+# Modes: "off" | "no_invalidate" | "invalidate" | "ttl_only"
+CACHE_MODE = os.getenv("CACHE_MODE", "off")
+CACHE_TTL = int(os.getenv("CACHE_TTL", "60"))
 
 app = FastAPI()
-
-# In-memory sessions (breaks when requests bounce between servers)
-LOCAL_SESSIONS: dict[str, str] = {}
-# Shared Redis sessions (works across every stateless server)
 REDIS_CLIENT = redis.Redis(host="127.0.0.1", port=6379, decode_responses=True)
 
 
@@ -24,47 +22,29 @@ class VoteIn(BaseModel):
     restaurant_id: int
 
 
-class LoginIn(BaseModel):
-    username: str
-
-
-@app.middleware("http")
-async def add_server_header(request, call_next):
-    response = await call_next(request)
-    response.headers["X-Served-By"] = SERVER_NAME
-    return response
+def results_cache_key(group_id: int, round_id: int) -> str:
+    return f"results:{group_id}:{round_id}"
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "server": SERVER_NAME}
+    return {"status": "ok", "cache_mode": CACHE_MODE, "cache_ttl": CACHE_TTL}
 
 
-@app.post("/login")
-def login(body: LoginIn):
-    token = str(uuid.uuid4())
-    if USE_REDIS:
-        REDIS_CLIENT.setex(f"session:{token}", 3600, body.username)
-    else:
-        LOCAL_SESSIONS[token] = body.username
-    return {"token": token, "served_by": SERVER_NAME, "store": "redis" if USE_REDIS else "memory"}
-
-
-@app.get("/me")
-def me(x_session_token: str | None = Header(default=None)):
-    if not x_session_token:
-        raise HTTPException(status_code=401, detail="Missing X-Session-Token header")
-    user = (
-        REDIS_CLIENT.get(f"session:{x_session_token}")
-        if USE_REDIS
-        else LOCAL_SESSIONS.get(x_session_token)
-    )
-    if not user:
-        raise HTTPException(
-            status_code=401,
-            detail=f"Session not found on {SERVER_NAME} (logged out!)",
-        )
-    return {"username": user, "served_by": SERVER_NAME, "store": "redis" if USE_REDIS else "memory"}
+@app.get("/cache/stats")
+def cache_stats():
+    info = REDIS_CLIENT.info("stats")
+    hits = info.get("keyspace_hits", 0)
+    misses = info.get("keyspace_misses", 0)
+    total = hits + misses
+    ratio = round((hits / total) * 100, 2) if total else 0.0
+    return {
+        "cache_mode": CACHE_MODE,
+        "cache_ttl": CACHE_TTL,
+        "keyspace_hits": hits,
+        "keyspace_misses": misses,
+        "hit_ratio_pct": ratio,
+    }
 
 
 @app.get("/restaurants")
@@ -85,11 +65,25 @@ def cast_vote(vote: VoteIn):
                 (vote.user_id, vote.group_id, vote.round_id, vote.restaurant_id),
             )
             vote_id = cur.fetchone()[0]
-    return {"vote_id": vote_id, "served_by": SERVER_NAME}
+
+    invalidated = False
+    if CACHE_MODE == "invalidate":
+        REDIS_CLIENT.delete(results_cache_key(vote.group_id, vote.round_id))
+        invalidated = True
+
+    return {"vote_id": vote_id, "cache_invalidated": invalidated}
 
 
 @app.get("/results/{group_id}/{round_id}")
-def get_results(group_id: int, round_id: int):
+def get_results(group_id: int, round_id: int, response: Response):
+    key = results_cache_key(group_id, round_id)
+
+    if CACHE_MODE != "off":
+        cached = REDIS_CLIENT.get(key)
+        if cached is not None:
+            response.headers["X-Cache"] = "HIT"
+            return json.loads(cached)
+
     with psycopg.connect(DB_URL) as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -105,4 +99,14 @@ def get_results(group_id: int, round_id: int):
                 (group_id, round_id),
             )
             rows = cur.fetchall()
-    return [{"restaurant": r[0], "votes": r[1]} for r in rows]
+
+    payload = [{"restaurant": r[0], "votes": r[1]} for r in rows]
+
+    if CACHE_MODE != "off":
+        ttl = 5 if CACHE_MODE == "ttl_only" else CACHE_TTL
+        REDIS_CLIENT.setex(key, ttl, json.dumps(payload))
+        response.headers["X-Cache"] = "MISS"
+    else:
+        response.headers["X-Cache"] = "BYPASS"
+
+    return payload
