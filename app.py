@@ -1,18 +1,24 @@
-import json
 import os
-from fastapi import FastAPI, Response
+import time
+from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel
 import psycopg
-import redis
 
-DB_URL = "postgresql://lunchuser:lunchpass@127.0.0.1:5432/lunchroulette"
-
-# Modes: "off" | "no_invalidate" | "invalidate" | "ttl_only"
-CACHE_MODE = os.getenv("CACHE_MODE", "off")
-CACHE_TTL = int(os.getenv("CACHE_TTL", "60"))
+PRIMARY_DB_URL = os.getenv(
+    "PRIMARY_DB_URL",
+    "postgresql://lunchuser:lunchpass@127.0.0.1:5432/lunchroulette",
+)
+REPLICA_DB_URL = os.getenv(
+    "REPLICA_DB_URL",
+    "postgresql://lunchuser:lunchpass@127.0.0.1:5433/lunchroulette",
+)
+# Set RYW=1 to enable read-your-writes (pin recent writers to primary for RYW_SECONDS)
+RYW_ENABLED = os.getenv("RYW", "0") == "1"
+RYW_SECONDS = float(os.getenv("RYW_SECONDS", "5"))
 
 app = FastAPI()
-REDIS_CLIENT = redis.Redis(host="127.0.0.1", port=6379, decode_responses=True)
+# Tracks the last write timestamp per user_id for read-your-writes routing
+LAST_WRITE_BY_USER: dict[int, float] = {}
 
 
 class VoteIn(BaseModel):
@@ -22,69 +28,69 @@ class VoteIn(BaseModel):
     restaurant_id: int
 
 
-def results_cache_key(group_id: int, round_id: int) -> str:
-    return f"results:{group_id}:{round_id}"
+def pick_read_db(user_id: int | None) -> tuple[str, str]:
+    if RYW_ENABLED and user_id is not None:
+        last_ts = LAST_WRITE_BY_USER.get(user_id)
+        if last_ts is not None and (time.time() - last_ts) < RYW_SECONDS:
+            return PRIMARY_DB_URL, "primary-ryw"
+    return REPLICA_DB_URL, "replica"
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "cache_mode": CACHE_MODE, "cache_ttl": CACHE_TTL}
-
-
-@app.get("/cache/stats")
-def cache_stats():
-    info = REDIS_CLIENT.info("stats")
-    hits = info.get("keyspace_hits", 0)
-    misses = info.get("keyspace_misses", 0)
-    total = hits + misses
-    ratio = round((hits / total) * 100, 2) if total else 0.0
     return {
-        "cache_mode": CACHE_MODE,
-        "cache_ttl": CACHE_TTL,
-        "keyspace_hits": hits,
-        "keyspace_misses": misses,
-        "hit_ratio_pct": ratio,
+        "status": "ok",
+        "primary": PRIMARY_DB_URL.split("@")[-1],
+        "replica": REPLICA_DB_URL.split("@")[-1],
+        "ryw_enabled": RYW_ENABLED,
     }
 
 
-@app.get("/restaurants")
-def list_restaurants():
-    with psycopg.connect(DB_URL) as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT id, name, cuisine FROM restaurants ORDER BY id;")
-            rows = cur.fetchall()
-    return [{"id": r[0], "name": r[1], "cuisine": r[2]} for r in rows]
-
-
 @app.post("/votes")
-def cast_vote(vote: VoteIn):
-    with psycopg.connect(DB_URL) as conn:
+def cast_vote(vote: VoteIn, response: Response):
+    with psycopg.connect(PRIMARY_DB_URL) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO votes (user_id, group_id, round_id, restaurant_id) VALUES (%s, %s, %s, %s) RETURNING id;",
                 (vote.user_id, vote.group_id, vote.round_id, vote.restaurant_id),
             )
             vote_id = cur.fetchone()[0]
+    LAST_WRITE_BY_USER[vote.user_id] = time.time()
+    response.headers["X-DB-Role"] = "primary"
+    return {"vote_id": vote_id, "written_to": "primary"}
 
-    invalidated = False
-    if CACHE_MODE == "invalidate":
-        REDIS_CLIENT.delete(results_cache_key(vote.group_id, vote.round_id))
-        invalidated = True
 
-    return {"vote_id": vote_id, "cache_invalidated": invalidated}
+@app.get("/votes/{vote_id}")
+def get_vote(vote_id: int, response: Response, user_id: int | None = None):
+    db_url, role = pick_read_db(user_id)
+    response.headers["X-DB-Role"] = role
+    with psycopg.connect(db_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, user_id, group_id, round_id, restaurant_id FROM votes WHERE id = %s;",
+                (vote_id,),
+            )
+            row = cur.fetchone()
+    if not row:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Vote {vote_id} not found on {role} (replication lag!)",
+        )
+    return {
+        "vote_id": row[0],
+        "user_id": row[1],
+        "group_id": row[2],
+        "round_id": row[3],
+        "restaurant_id": row[4],
+        "read_from": role,
+    }
 
 
 @app.get("/results/{group_id}/{round_id}")
-def get_results(group_id: int, round_id: int, response: Response):
-    key = results_cache_key(group_id, round_id)
-
-    if CACHE_MODE != "off":
-        cached = REDIS_CLIENT.get(key)
-        if cached is not None:
-            response.headers["X-Cache"] = "HIT"
-            return json.loads(cached)
-
-    with psycopg.connect(DB_URL) as conn:
+def get_results(group_id: int, round_id: int, response: Response, user_id: int | None = None):
+    db_url, role = pick_read_db(user_id)
+    response.headers["X-DB-Role"] = role
+    with psycopg.connect(db_url) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -99,14 +105,4 @@ def get_results(group_id: int, round_id: int, response: Response):
                 (group_id, round_id),
             )
             rows = cur.fetchall()
-
-    payload = [{"restaurant": r[0], "votes": r[1]} for r in rows]
-
-    if CACHE_MODE != "off":
-        ttl = 5 if CACHE_MODE == "ttl_only" else CACHE_TTL
-        REDIS_CLIENT.setex(key, ttl, json.dumps(payload))
-        response.headers["X-Cache"] = "MISS"
-    else:
-        response.headers["X-Cache"] = "BYPASS"
-
-    return payload
+    return {"read_from": role, "results": [{"restaurant": r[0], "votes": r[1]} for r in rows]}
